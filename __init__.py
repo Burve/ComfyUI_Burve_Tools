@@ -14,9 +14,9 @@ async def comfy_entrypoint():
                 "DynamicCombo and native video input support "
                 "with comfy_api.latest available."
             ) from exc
-        if exc.name and exc.name.startswith("google.genai"):
+        if exc.name == "google" or (exc.name and exc.name.startswith("google.genai")):
             raise RuntimeError(
-                "ComfyUI_Burve_Tools 3.0.0 requires google-genai>=2.13.0,<3."
+                "ComfyUI_Burve_Tools requires google-genai>=3.8.0,<4."
             ) from exc
         raise
 

@@ -157,10 +157,11 @@ def install_test_stubs():
             self.status = ""
             super().__init__(str(response_json))
 
-    genai_stub.__version__ = "2.13.0"
+    genai_stub.__version__ = "3.8.0"
     genai_stub.Client = DummyClient
     genai_stub.types = pytypes.SimpleNamespace(
         ImageConfig=DummyConfig,
+        ImageMetadata=DummyConfig,
         GenerateContentConfig=DummyConfig,
         HttpOptions=DummyConfig,
         ThinkingConfig=DummyConfig,
@@ -2006,6 +2007,16 @@ class GeneratedImagePipeTests(unittest.TestCase):
 
 
 class BurveSaveGeneratedImageTests(unittest.TestCase):
+    def test_failed_generation_does_not_save_a_placeholder(self):
+        blank, _, _, _, pipe, *_ = BurveVertexImageGen()._blank_result("504 DEADLINE_EXCEEDED")
+        saver = BurveSaveGeneratedImage()
+        with tempfile.TemporaryDirectory() as output_dir, \
+                mock.patch.object(saver, "_get_output_directory", return_value=output_dir):
+            output = saver.save(blank, "failed_svg", pipe)
+            self.assertEqual(os.listdir(output_dir), [])
+            self.assertEqual(output["ui"]["images"], [])
+            self.assertIn("No file saved", output["result"][0])
+
     def _make_pipe(self, items, notes=""):
         return {
             "kind": GENERATED_IMAGE_PIPE_KIND,
@@ -2302,7 +2313,8 @@ class BurveV3ExtensionTests(unittest.TestCase):
     def test_package_entrypoint_returns_extension_with_stable_node_ids(self):
         node_map = self._get_node_map()
 
-        self.assertEqual(len(node_map), 19)
+        self.assertEqual(len(node_map), 20)
+        self.assertIn("BurveGeminiAsset", node_map)
         self.assertIn("BurveGoogleImageGen", node_map)
         self.assertIn("BurveVertexImageGen", node_map)
         self.assertIn("BurveSaveGeneratedImage", node_map)
@@ -2403,7 +2415,7 @@ class BurveV3ExtensionTests(unittest.TestCase):
                 self.assertIn(appended_input, input_ids)
             if node_id == "BurveVertexImageGen":
                 self.assertEqual(
-                    input_ids[-5:],
+                    input_ids[-7:-2],
                     [
                         "vertex_location_mode",
                         "vertex_output_mime_type",
@@ -2412,6 +2424,7 @@ class BurveV3ExtensionTests(unittest.TestCase):
                         "prominent_people",
                     ],
                 )
+            self.assertEqual(input_ids[-2:], ["source_image", "mask"])
 
             v1_info = schema.get_v1_info(include_hidden=False)
             self.assertEqual(v1_info["input_order"]["required"], ["prompt", "model", "seed"])
@@ -2616,7 +2629,7 @@ class BurveV3ExtensionTests(unittest.TestCase):
 
     def test_dependency_gate_fails_when_google_genai_version_is_too_old(self):
         with mock.patch.object(gemini_service_module.genai, "__version__", "1.52.0"):
-            with self.assertRaisesRegex(RuntimeError, "google-genai>=2.13.0,<3"):
+            with self.assertRaisesRegex(RuntimeError, r"google-genai>=3\.8\.0,<4"):
                 gemini_service_module.ensure_google_genai_compatibility()
 
 
@@ -3146,7 +3159,10 @@ class BurveImageGenAuthTests(unittest.TestCase):
             with mock.patch.object(nodes_module.genai, "Client") as mock_client:
                 node._build_client()
 
-        mock_client.assert_called_once_with(api_key="test-key")
+        mock_client.assert_called_once_with(
+            api_key="test-key",
+            http_options={"api_version": "v1beta", "retry_options": {"attempts": 1}},
+        )
 
     def test_vertex_node_builds_vertex_client_with_project_and_location(self):
         node = BurveVertexImageGen()
@@ -3166,6 +3182,7 @@ class BurveImageGenAuthTests(unittest.TestCase):
             vertexai=True,
             project="demo-project",
             location="us-central1",
+            http_options={"retry_options": {"attempts": 1}},
         )
 
     def test_google_node_missing_auth_mentions_gemini_key_only(self):
@@ -3308,6 +3325,7 @@ class GeminiImageModernizationTests(unittest.TestCase):
             list(gemini_service_module.GEMINI_IMAGE_MODEL_SPECS),
             [
                 "gemini-nano-banana-2.1",
+                "gemini-nano-banana-3",
                 "gemini-3.1-flash-image",
                 "gemini-3-pro-image",
                 "gemini-3.1-flash-lite-image",
@@ -3807,33 +3825,87 @@ class GeminiImageModernizationTests(unittest.TestCase):
         self.assertTrue(catalog["gemini-nano-banana-2.1"]["available_in_discovery"])
         self.assertEqual(catalog["gemini-2.5-flash-image"]["retirement_date"], "2027-03-15")
 
-    def test_saved_preview_workflow_fixture_normalizes_without_socket_reordering(self):
-        fixture_path = os.path.join(
-            REPO_DIR,
-            "tests",
-            "fixtures",
-            "gemini_preview_workflows.json",
-        )
-        with open(fixture_path, "r", encoding="utf-8") as handle:
-            fixture = json.load(handle)
-        self.assertEqual(
-            fixture["legacy_output_order"],
-            [
-                "image",
-                "thinking_image",
-                "thinking_process",
-                "system_messages",
-                "generated_image_pipe",
-            ],
-        )
-        normalized = [
-            gemini_service_module.normalize_model_selection(node["model"]).model_id
-            for node in fixture["nodes"]
-        ]
-        self.assertEqual(
-            normalized,
-            ["gemini-3.1-flash-image", "gemini-3-pro-image"],
-        )
+    def test_saved_preview_selections_normalize_without_socket_reordering(self):
+        legacy_outputs = ("image", "thinking_image", "thinking_process", "system_messages", "generated_image_pipe")
+        for node, model, aspect, resolution in (
+            (BurveGoogleImageGen, "gemini-3.1-flash-image", "1:1", "1K"),
+            (BurveVertexImageGen, "gemini-3-pro-image", "16:9", "2K"),
+        ):
+            with self.subTest(model=model):
+                saved = {"model": model + "-preview", "aspect_ratio": aspect, "resolution": resolution}
+                normalized = gemini_service_module.normalize_model_selection(saved, node.PROVIDER_ID)
+                self.assertEqual(normalized.model_id, model)
+                self.assertEqual(normalized.values["aspect_ratio"], aspect)
+                self.assertEqual(normalized.values["resolution"], resolution)
+                self.assertEqual(node.RETURN_NAMES[:len(legacy_outputs)], legacy_outputs)
+
+
+class NanoBanana3NodeTests(unittest.TestCase):
+    def test_vertex_svg_deadline_diagnostic_reports_route_and_active_settings(self):
+        node = BurveVertexImageGen()
+        request = pytypes.SimpleNamespace(model_id="gemini-nano-banana-3", operation="svg",
+                                          api_mode="generate_content", provider_id="vertex", effective_location="global")
+        deadline = nodes_module.GeminiRequestTimeoutError(300, 1, TimeoutError("504 DEADLINE_EXCEEDED"))
+        message = node._format_generation_error(deadline, request, 300)
+        self.assertIn("global", message)
+        self.assertIn("svg_resolution", message)
+        self.assertIn("request_timeout_seconds", message)
+        self.assertNotIn("Try global", message)
+        self.assertEqual(node._normalize_request_timeout_seconds(75, {"operation": "svg"}), 75)
+
+    def test_automatic_timeout_uses_the_active_operation_and_size(self):
+        node = BurveGoogleImageGen()
+        for operation, size, thinking, expected in (
+            ("layers", "1K", "MEDIUM", 300), ("generate", "8K", "MEDIUM", 300),
+            ("generate", "4K", "HIGH", 300), ("generate", "4K", "MEDIUM", 120),
+            ("masked_edit", "8K", "HIGH", 120),
+        ):
+            settings = {"operation": operation, "resolution": size, "thinking_level": thinking}
+            with self.subTest(settings=settings):
+                self.assertEqual(node._normalize_request_timeout_seconds(0, settings), expected)
+
+    def test_svg_uses_longer_automatic_timeout_and_honors_explicit_override(self):
+        response = pytypes.SimpleNamespace(id="single-turn", steps=[])
+        node = BurveGoogleImageGen()
+        with mock.patch.object(node, "_get_provider_auth_error", return_value=None), \
+                mock.patch.object(node, "_build_client", return_value=object()), \
+                mock.patch.object(node, "_request_gemini", return_value=(response, ())) as send:
+            for timeout, expected in ((0, 300), (75, 75)):
+                with self.subTest(timeout=timeout):
+                    result = node.generate_image(
+                        prompt="Editable sign", model={"model": "gemini-nano-banana-3", "operation": "svg"},
+                        seed=1, request_timeout_seconds=timeout,
+                    )
+                    self.assertEqual(result[8]["interaction_id"], "single-turn", result[3])
+                    self.assertEqual(send.call_args.kwargs["request_timeout_seconds"], expected)
+
+    def test_single_turn_svg_does_not_issue_a_stored_interaction_pipe(self):
+        response = pytypes.SimpleNamespace(id="single-turn", steps=[])
+        node = BurveGoogleImageGen()
+        with mock.patch.object(node, "_get_provider_auth_error", return_value=None), \
+                mock.patch.object(node, "_build_client", return_value=object()), \
+                mock.patch.object(node, "_request_gemini", return_value=(response, ())):
+            result = node.generate_image(
+                prompt="Editable sign", model={"model": "gemini-nano-banana-3", "operation": "svg"},
+                seed=1, api_mode="interactions", conversation_mode="stateful",
+            )
+        self.assertEqual(result[8]["interaction_id"], "single-turn", result[3])
+        self.assertFalse(result[8]["stored"])
+
+    def test_upscale_accepts_empty_prompt_and_discards_inactive_connections(self):
+        source = torch.zeros((1, 16, 16, 3))
+        for node_cls in (BurveGoogleImageGen, BurveVertexImageGen):
+            with self.subTest(node=node_cls.__name__), mock.patch.object(
+                nodes_module, "prepare_gemini_request", side_effect=ValueError("captured")
+            ) as prepare:
+                node_cls().generate_image(
+                    prompt="", model={"model": "gemini-nano-banana-3", "operation": "upscale"},
+                    seed=0, source_image=source, mask=object(), character_pipe={"inactive": True},
+                )
+                prepare.assert_called_once()
+                self.assertIs(prepare.call_args.kwargs["source_image"], source)
+                self.assertIsNone(prepare.call_args.kwargs["mask"])
+                self.assertEqual(prepare.call_args.kwargs["prompt"], "")
 
 
 class NanoBanana21Tests(unittest.TestCase):

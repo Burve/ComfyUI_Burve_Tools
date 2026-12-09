@@ -6,6 +6,7 @@ import importlib.metadata
 import io
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -18,6 +19,16 @@ from PIL import Image
 from google import genai
 from google.genai import types
 
+if __package__:
+    from . import nano_banana
+else:
+    import nano_banana
+
+try:
+    from .gemini_assets import SVG_MIME_TYPE
+except ImportError:
+    from gemini_assets import SVG_MIME_TYPE
+
 try:
     import pillow_heif
 
@@ -26,7 +37,7 @@ except ImportError:
     pillow_heif = None
 
 
-MIN_GOOGLE_GENAI_VERSION = "2.13.0"
+MIN_GOOGLE_GENAI_VERSION = "3.8.0"
 DEFAULT_GEMINI_IMAGE_MODEL = "gemini-nano-banana-2.1"
 THINKING_PROCESS_DEFAULT = "No thinking output returned by the model."
 SYSTEM_MESSAGES_DEFAULT = "No system messages."
@@ -154,6 +165,7 @@ class PreparedGeminiRequest:
     response_mode: str
     search_mode: str
     effective_location: str
+    operation: str = "generate"
 
 
 class GeminiAspectRatioCompatibilityError(ValueError):
@@ -163,13 +175,15 @@ class GeminiAspectRatioCompatibilityError(ValueError):
 @dataclass(frozen=True)
 class ParsedGeminiImageArtifact:
     mime_type: str | None
-    raw_bytes: bytes
+    raw_bytes: bytes | None
     sha256: str
     source: str
     is_thought: bool = False
     sequence_index: int = 0
     width: int | None = None
     height: int | None = None
+    uri: str = ""
+    role: str = "image"
 
 
 @dataclass(frozen=True)
@@ -184,6 +198,95 @@ class ParsedGeminiResponse:
     content_pipe: dict[str, Any]
     interaction_id: str
     search_suggestions_html: str
+    asset_notes: str = ""
+
+
+@dataclass
+class _ResponseAssets:
+    operation: str
+    file_loader: Callable[[str], bytes] | None
+    artifacts: list[ParsedGeminiImageArtifact] = field(default_factory=list)
+    blocks: list[dict[str, Any]] = field(default_factory=list)
+    normal_images: list[torch.Tensor] = field(default_factory=list)
+    thinking_images: list[torch.Tensor] = field(default_factory=list)
+    diagnostics: list[str] = field(default_factory=list)
+    seen: set[tuple[bool, str]] = field(default_factory=set)
+
+    def add(self, data, mime_type, uri, is_thought, source):
+        index = len(self.artifacts)
+        role = "svg" if mime_type == SVG_MIME_TYPE else "image"
+        if self.operation == "svg" and role == "image" and not is_thought:
+            role = "preview"
+        width = height = None
+        image_bytes = None
+        digest = ""
+        if not data and uri:
+            source = "file_uri"
+            try:
+                if self.file_loader is None:
+                    raise ValueError("No provider download is configured.")
+                data = self.file_loader(uri)
+                if not data:
+                    raise ValueError("The provider returned an empty file.")
+            except Exception as exc:
+                data = None
+                self.diagnostics.append(f"Could not retrieve asset {index + 1} ({uri}): {exc}")
+        if data is not None:
+            try:
+                image_bytes = _decode_image_data(data)
+                digest = hashlib.sha256(image_bytes).hexdigest()
+                if not self.operation and (is_thought, digest) in self.seen:
+                    return
+                if role != "svg":
+                    image_tensor, width, height = _image_part_to_tensor(
+                        image_bytes, preserve_alpha=bool(self.operation),
+                    )
+                    images = self.thinking_images if is_thought else self.normal_images
+                    images.append(image_tensor)
+                if not self.operation:
+                    self.seen.add((is_thought, digest))
+            except Exception as exc:
+                origin = "GenerateContent image part" if source == "response_bytes" else "Interactions image block"
+                if uri:
+                    origin = f"file asset at {uri}"
+                self.diagnostics.append(f"Malformed {origin} was skipped: {type(exc).__name__}: {exc}")
+                if not uri:
+                    self.blocks.append({"type": "malformed_image", "is_thought": is_thought, "error": str(exc)})
+                    return
+                image_bytes = None
+                digest = ""
+
+        self.artifacts.append(ParsedGeminiImageArtifact(
+            mime_type=mime_type, raw_bytes=image_bytes, sha256=digest, source=source,
+            is_thought=is_thought, sequence_index=len(self.blocks), width=width, height=height,
+            uri=uri, role=role,
+        ))
+        block = {"type": "image" if image_bytes is not None else "image_uri",
+                 "artifact_index": index, "is_thought": is_thought}
+        if uri:
+            block["uri"] = uri
+        self.blocks.append(block)
+
+    def batches(self):
+        normal, omitted_normal = _compatible_batch(self.normal_images)
+        thoughts, omitted_thoughts = _compatible_batch(self.thinking_images)
+        messages = []
+        final = [item for item in self.artifacts if not item.is_thought]
+        if not self.normal_images:
+            if self.thinking_images and not final:
+                normal = self.thinking_images[0]
+                messages.append("No final image was returned; the first thought image is exposed on the legacy image output.")
+            elif not final:
+                messages.extend(NO_IMAGE_MESSAGES)
+            else:
+                messages.append("No local raster preview was supplied for the final asset(s).")
+        for count, name in ((omitted_normal, "final"), (omitted_thoughts, "thought")):
+            if count:
+                messages.append(f"{count} differently sized {name} image(s) remain available in "
+                                "generated_image_pipe/interleaved_content but were omitted from the legacy batch.")
+        if self.operation == "svg" and final and all(asset.role == "preview" for asset in final):
+            self.diagnostics.append("Preview-only response: the provider returned a raster preview without an editable SVG.")
+        return normal, thoughts, messages + self.diagnostics
 
 
 def _combo_field(key: str, default: str, options: tuple[str, ...]) -> GeminiImageFieldSpec:
@@ -235,6 +338,40 @@ GEMINI_IMAGE_MODEL_SPECS = MappingProxyType(
             provider_api_modes=MappingProxyType({"vertex": ("generate_content",)}),
             provider_aspect_ratios=MappingProxyType({"vertex": FLASH_31_ASPECT_RATIOS + ("9:21",)}),
             provider_sampling_parameters=MappingProxyType({"vertex": ()}),
+        ),
+        nano_banana.MODEL_ID: GeminiImageModelSpec(
+            model_id=nano_banana.MODEL_ID,
+            display_name="Gemini Nano Banana 3",
+            aliases=(),
+            lifecycle_status="stable",
+            retirement_date=None,
+            fields=(
+                _combo_field("operation", "generate", nano_banana.OPERATIONS),
+                _combo_field("aspect_ratio", "auto", ("auto",) + FLASH_31_ASPECT_RATIOS),
+                _combo_field("resolution", "1K", ("1K", "2K", "4K", "8K", "custom")),
+                _combo_field("upscale_resolution", "2K", ("2K", "4K", "8K")),
+                _combo_field("svg_resolution", "2K", ("2K", "1K", "custom")),
+                GeminiImageFieldSpec("custom_width", "int", 1024),
+                GeminiImageFieldSpec("custom_height", "int", 1024),
+                _combo_field("background", "auto", ("auto", "opaque", "transparent")),
+                _combo_field("thinking_level", "MEDIUM", ("MINIMAL", "MEDIUM", "HIGH")),
+                _bool_field("include_thoughts", False),
+                _combo_field("search_mode", "off", ("off", "web", "image", "web+image")),
+                _combo_field("output_mime_type", "default", ("default", "image/png", "image/jpeg")),
+            ),
+            providers=("aistudio", "vertex"),
+            api_modes=("generate_content", "interactions"),
+            vertex_global_only=True,
+            input_modalities=("text", "image", "video", "document"),
+            response_modes=("text_and_image", "image_only"),
+            max_reference_images=14,
+            reference_role_limits=_role_limits(object=10, character=4, style=0, generic=14),
+            search_modes=("off", "web", "image", "web+image"),
+            thinking_levels=("MINIMAL", "MEDIUM", "HIGH"),
+            output_mime_types=_mime_types(aistudio=("image/png", "image/jpeg"),
+                                          vertex=("image/png", "image/jpeg")),
+            provider_sampling_parameters=MappingProxyType({"aistudio": (), "vertex": ()}),
+            documentation_url="https://docs.cloud.google.com/gemini/platform/models/gemini/nano-banana-3",
         ),
         "gemini-3.1-flash-image": GeminiImageModelSpec(
             model_id="gemini-3.1-flash-image",
@@ -402,19 +539,20 @@ def ensure_google_genai_compatibility() -> None:
             "WebSearch",
             "ImageSearch",
             "ProminentPeople",
+            "ImageMetadata",
         )
         if not hasattr(types, symbol)
     ]
     client_has_interactions = hasattr(genai.Client, "interactions")
 
-    if parsed < (2, 13, 0) or parsed >= (3, 0, 0) or missing_symbols or not client_has_interactions:
+    if parsed < _parse_version(MIN_GOOGLE_GENAI_VERSION) or parsed >= (4, 0, 0) or missing_symbols or not client_has_interactions:
         details = [f"detected google-genai version: {version}"]
         if missing_symbols:
             details.append(f"missing symbols: {', '.join(missing_symbols)}")
         if not client_has_interactions:
             details.append("missing client.interactions API")
         raise RuntimeError(
-            "ComfyUI_Burve_Tools 3.0.0 requires google-genai>=2.13.0,<3.\n"
+            "ComfyUI_Burve_Tools requires google-genai>=3.8.0,<4.\n"
             + "\n".join(details)
         )
 
@@ -442,6 +580,8 @@ def get_model_fields(
     spec = get_model_spec(model_id)
     if provider_id not in spec.providers:
         raise ValueError(f"{model_id} does not support Google provider '{provider_id}'.")
+    if model_id == nano_banana.MODEL_ID and provider_id == "vertex":
+        return spec.fields + (GeminiImageFieldSpec("vertex_output_uri_prefix", "string", ""),)
     ratios = spec.provider_aspect_ratios.get(provider_id)
     if ratios is None:
         return spec.fields
@@ -466,7 +606,9 @@ def get_supported_sampling_parameters(model_id: str, provider_id: str) -> tuple[
 
 def build_dynamic_combo_options(io_module, provider_id: str = "aistudio") -> list[Any]:
     options = []
-    for model_id, spec in GEMINI_IMAGE_MODEL_SPECS.items():
+    # DynamicCombo needs the serialized ID's field definitions while it restores a workflow.
+    for model_id in (*GEMINI_IMAGE_MODEL_SPECS, *GEMINI_IMAGE_MODEL_ALIASES):
+        spec = get_model_spec(model_id)
         if provider_id not in spec.providers:
             continue
         inputs = []
@@ -481,6 +623,10 @@ def build_dynamic_combo_options(io_module, provider_id: str = "aistudio") -> lis
                 )
             elif field.field_type == "boolean":
                 inputs.append(io_module.Boolean.Input(field.key, default=field.default))
+            elif field.field_type == "int":
+                inputs.append(io_module.Int.Input(field.key, default=field.default, min=1, max=8192))
+            elif field.field_type == "string":
+                inputs.append(io_module.String.Input(field.key, default=field.default))
             else:
                 raise ValueError(f"Unsupported Gemini model field type: {field.field_type}")
         options.append(io_module.DynamicCombo.Option(model_id, inputs))
@@ -541,6 +687,10 @@ def normalize_model_selection(model: Any, provider_id: str = "aistudio") -> Norm
                 )
         elif field.field_type == "boolean" and not isinstance(value, bool):
             raise ValueError(f"{field.key} must be a boolean for {requested_model_id}.")
+        elif field.field_type == "int" and type(value) is not int:
+            raise ValueError(f"{field.key} must be an integer.")
+        elif field.field_type == "string" and not isinstance(value, str):
+            raise ValueError(f"{field.key} must be a string.")
         normalized_values[field.key] = value
 
     return NormalizedModelSelection(
@@ -557,6 +707,8 @@ def resolve_model_selection_with_aspect_ratio_override(
     provider_id: str = "aistudio",
 ) -> NormalizedModelSelection:
     selection = normalize_model_selection(model, provider_id)
+    if selection.model_id == nano_banana.MODEL_ID and not nano_banana.uses_aspect_ratio(selection.values):
+        return selection
     if aspect_ratio_override is None:
         return selection
     if not isinstance(aspect_ratio_override, str):
@@ -608,7 +760,8 @@ def resolve_api_mode(
     if requested_api_mode == "auto":
         api_mode = (
             "interactions"
-            if provider_id == "aistudio" and "interactions" in supported_api_modes
+            if (provider_id == "aistudio" or (model_id == nano_banana.MODEL_ID and conversation_mode == "stateful"))
+            and "interactions" in supported_api_modes
             else "generate_content"
         )
     else:
@@ -662,6 +815,8 @@ def prepare_gemini_request(
     system_instructions: str = "",
     reference_images: Any = None,
     reference_pack: Any = None,
+    source_image: Any = None,
+    mask: Any = None,
     input_files: Any = None,
     video: Any = None,
     video_url: str = "",
@@ -686,6 +841,23 @@ def prepare_gemini_request(
         provider_id=provider_id,
     )
     spec = get_model_spec(selection.model_id)
+    nb3 = selection.model_id == nano_banana.MODEL_ID
+    operation = selection.values.get("operation", "generate")
+    if nb3:
+        prompt = nano_banana.operation_prompt(operation, prompt)
+        if operation != "generate":
+            input_files, video, video_url, system_instructions = None, None, "", ""
+            vertex_output_mime_type, person_generation, prominent_people = "default", "default", "default"
+            output_compression_quality = 90
+            selection = replace(selection, values=MappingProxyType({**selection.values, "search_mode": "off"}))
+        if operation not in nano_banana.HAS_REFERENCES:
+            reference_images, reference_pack = None, None
+        if operation not in nano_banana.HAS_HISTORY or api_mode == "generate_content":
+            previous_interaction, conversation_mode = None, "stateless"
+        elif conversation_mode == "stateless":
+            previous_interaction = None
+        if operation == "upscale":
+            response_mode = "image_only"
     preflight_messages = list(selection.messages)
     compatibility_api_mode = api_mode
     if (
@@ -767,6 +939,15 @@ def prepare_gemini_request(
             "previous_interaction is connected, but conversation_mode is stateless."
         )
 
+    image_options = None
+    if nb3:
+        references = nano_banana.source_parts(selection.values, source_image, mask, references, previous_interaction_id)
+        prefix = str(selection.values.get("vertex_output_uri_prefix", "")).strip()
+        if prefix and not re.fullmatch(r"gs://[a-z0-9][a-z0-9._-]+[a-z0-9](?:/[^\r\n?#]*)?", prefix):
+            raise ValueError("vertex_output_uri_prefix must be a Cloud Storage URI such as gs://bucket/prefix/.")
+        image_options = nano_banana.image_options(selection.values, provider_id, resolved_api_mode,
+            vertex_output_mime_type, output_compression_quality, person_generation, prominent_people)
+
     if provider_id == "vertex":
         if vertex_output_mime_type not in {
             "default",
@@ -805,12 +986,15 @@ def prepare_gemini_request(
             person_generation=person_generation,
             prominent_people=prominent_people,
             preflight_messages=preflight_messages,
+            image_options=image_options,
         )
         contents = _build_generate_content_contents(
             prompt=prompt,
             references=references,
             files=files,
             video_input=video_input,
+            preserve_alpha=nb3,
+            prompt_last=operation == "svg",
         )
         interaction_kwargs: dict[str, Any] = {}
     else:
@@ -831,6 +1015,9 @@ def prepare_gemini_request(
             temperature=float(temperature) if "temperature" in sampling_parameters else None,
             top_p=float(top_p) if "top_p" in sampling_parameters else None,
             vertex_output_mime_type=vertex_output_mime_type,
+            image_options=image_options,
+            person_generation=person_generation,
+            prominent_people=prominent_people,
         )
 
     if provider_id == "vertex" and effective_location:
@@ -855,6 +1042,7 @@ def prepare_gemini_request(
         response_mode=response_mode,
         search_mode=search_mode,
         effective_location=effective_location,
+        operation=operation,
     )
 
 
@@ -914,14 +1102,13 @@ def build_contents(*, prompt: str, reference_images: Any = None) -> list[Any]:
 def parse_generate_content_response(
     response: Any,
     preflight_messages: tuple[str, ...] = (),
+    *,
+    operation: str = "",
+    file_loader: Callable[[str], bytes] | None = None,
 ) -> ParsedGeminiResponse:
-    normal_images: list[torch.Tensor] = []
-    thinking_images: list[torch.Tensor] = []
-    artifacts: list[ParsedGeminiImageArtifact] = []
+    assets = _ResponseAssets(operation, file_loader)
     thought_chunks: list[str] = []
     answer_chunks: list[str] = []
-    blocks: list[dict[str, Any]] = []
-    parse_diagnostics: list[str] = []
     system_messages = "\n".join(message for message in preflight_messages if message).strip()
 
     candidates = getattr(response, "candidates", None)
@@ -935,62 +1122,21 @@ def parse_generate_content_response(
     else:
         parts = list(getattr(response, "parts", None) or [])
 
-    normal_seen: set[str] = set()
-    thought_seen: set[str] = set()
     for part in parts:
         is_thought = bool(getattr(part, "thought", False))
-        inline_data = getattr(part, "inline_data", None)
-        raw_data = getattr(inline_data, "data", None) if inline_data is not None else None
-        if raw_data:
-            try:
-                image_bytes = _decode_image_data(raw_data)
-                image_hash = hashlib.sha256(image_bytes).hexdigest()
-                seen = thought_seen if is_thought else normal_seen
-                if image_hash not in seen:
-                    seen.add(image_hash)
-                    image_tensor, width, height = _image_part_to_tensor(image_bytes)
-                    if is_thought:
-                        thinking_images.append(image_tensor)
-                    else:
-                        normal_images.append(image_tensor)
-                    artifact_index = len(artifacts)
-                    artifacts.append(
-                        ParsedGeminiImageArtifact(
-                            mime_type=getattr(inline_data, "mime_type", None),
-                            raw_bytes=image_bytes,
-                            sha256=image_hash,
-                            source="response_bytes",
-                            is_thought=is_thought,
-                            sequence_index=len(blocks),
-                            width=width,
-                            height=height,
-                        )
-                    )
-                    blocks.append(
-                        {
-                            "type": "image",
-                            "artifact_index": artifact_index,
-                            "is_thought": is_thought,
-                        }
-                    )
-            except Exception as exc:
-                parse_diagnostics.append(
-                    "Malformed GenerateContent image part was skipped: "
-                    f"{type(exc).__name__}: {exc}"
-                )
-                blocks.append(
-                    {
-                        "type": "malformed_image",
-                        "is_thought": is_thought,
-                        "error": str(exc),
-                    }
-                )
+        blob = getattr(part, "inline_data", None)
+        data = getattr(blob, "data", None)
+        file_data = getattr(part, "file_data", None)
+        uri = getattr(file_data, "file_uri", None) or ""
+        if data or uri:
+            mime_type = getattr(blob if data else file_data, "mime_type", None)
+            assets.add(data, mime_type, uri, is_thought, "response_bytes")
 
         text_value = getattr(part, "text", None)
         if text_value:
             target = thought_chunks if is_thought else answer_chunks
             target.append(str(text_value))
-            blocks.append(
+            assets.blocks.append(
                 {
                     "type": "text",
                     "text": str(text_value),
@@ -999,38 +1145,13 @@ def parse_generate_content_response(
                 }
             )
 
-    image_batch, omitted_normal = _compatible_batch(normal_images)
-    thinking_image_batch, omitted_thinking = _compatible_batch(thinking_images)
-    no_image_messages: list[str] = []
-    if not normal_images:
-        if thinking_images:
-            image_batch = thinking_images[0]
-            no_image_messages.append(
-                "No final image was returned; the first thought image is exposed on the legacy image output."
-            )
-        else:
-            image_batch = blank_image_tensor()
-            no_image_messages.extend(NO_IMAGE_MESSAGES)
-    if not thinking_images:
-        thinking_image_batch = blank_image_tensor()
-
-    if omitted_normal:
-        no_image_messages.append(
-            f"{omitted_normal} differently sized final image(s) remain available in "
-            "generated_image_pipe/interleaved_content but were omitted from the legacy batch."
-        )
-    if omitted_thinking:
-        no_image_messages.append(
-            f"{omitted_thinking} differently sized thought image(s) remain available in "
-            "generated_image_pipe/interleaved_content but were omitted from the legacy batch."
-        )
-    no_image_messages.extend(parse_diagnostics)
+    image_batch, thinking_image_batch, no_image_messages = assets.batches()
 
     thinking_process = "\n".join(thought_chunks).strip() or THINKING_PROCESS_DEFAULT
     response_text = "\n".join(answer_chunks).strip()
     if response_text:
         system_messages = append_message_block(system_messages, response_text)
-    if not normal_images:
+    if not any(not artifact.is_thought for artifact in assets.artifacts):
         if response_text:
             no_image_messages.append("Text response was returned without an image.")
         no_image_messages.extend(_collect_response_diagnostics(response, first_candidate))
@@ -1041,13 +1162,14 @@ def parse_generate_content_response(
         response=response,
         candidate=first_candidate,
     )
-    content_pipe = _build_content_pipe(blocks=blocks, artifacts=artifacts)
+    content_pipe = _build_content_pipe(blocks=assets.blocks, artifacts=assets.artifacts)
     return ParsedGeminiResponse(
         image_batch=image_batch,
         thinking_image_batch=thinking_image_batch,
         thinking_process=thinking_process,
         system_messages=system_messages.strip() or SYSTEM_MESSAGES_DEFAULT,
-        image_artifacts=tuple(artifacts),
+        image_artifacts=tuple(assets.artifacts),
+        asset_notes="\n".join(assets.diagnostics),
         response_text=response_text,
         grounding_metadata_json=json.dumps(grounding, ensure_ascii=False, indent=2),
         content_pipe=content_pipe,
@@ -1059,55 +1181,32 @@ def parse_generate_content_response(
 def parse_interaction_response(
     interaction: Any,
     preflight_messages: tuple[str, ...] = (),
+    *,
+    operation: str = "",
+    file_loader: Callable[[str], bytes] | None = None,
 ) -> ParsedGeminiResponse:
-    normal_images: list[torch.Tensor] = []
-    thinking_images: list[torch.Tensor] = []
-    artifacts: list[ParsedGeminiImageArtifact] = []
+    assets = _ResponseAssets(operation, file_loader)
     thought_chunks: list[str] = []
     answer_chunks: list[str] = []
-    blocks: list[dict[str, Any]] = []
     citations: list[dict[str, Any]] = []
     search_calls: list[dict[str, Any]] = []
     search_suggestions: list[str] = []
-    parse_diagnostics: list[str] = []
-    normal_seen: set[str] = set()
-    thought_seen: set[str] = set()
     system_messages = "\n".join(message for message in preflight_messages if message).strip()
+
+    def consume(item, is_thought=False):
+        _consume_interaction_content(
+            item=item, is_thought=is_thought, assets=assets, citations=citations,
+            thought_chunks=thought_chunks, answer_chunks=answer_chunks,
+        )
 
     for step in list(getattr(interaction, "steps", None) or []):
         step_type = str(getattr(step, "type", "") or "")
         if step_type == "thought":
-            for item in list(getattr(step, "summary", None) or []):
-                _consume_interaction_content(
-                    item=item,
-                    is_thought=True,
-                    normal_images=normal_images,
-                    thinking_images=thinking_images,
-                    artifacts=artifacts,
-                    normal_seen=normal_seen,
-                    thought_seen=thought_seen,
-                    thought_chunks=thought_chunks,
-                    answer_chunks=answer_chunks,
-                    blocks=blocks,
-                    citations=citations,
-                    diagnostics=parse_diagnostics,
-                )
+            for item in getattr(step, "summary", None) or []:
+                consume(item, is_thought=True)
         elif step_type == "model_output":
-            for item in list(getattr(step, "content", None) or []):
-                _consume_interaction_content(
-                    item=item,
-                    is_thought=False,
-                    normal_images=normal_images,
-                    thinking_images=thinking_images,
-                    artifacts=artifacts,
-                    normal_seen=normal_seen,
-                    thought_seen=thought_seen,
-                    thought_chunks=thought_chunks,
-                    answer_chunks=answer_chunks,
-                    blocks=blocks,
-                    citations=citations,
-                    diagnostics=parse_diagnostics,
-                )
+            for item in getattr(step, "content", None) or []:
+                consume(item)
             step_error = getattr(step, "error", None)
             if step_error:
                 system_messages = append_message_block(
@@ -1128,48 +1227,14 @@ def parse_interaction_response(
                 if isinstance(html, str) and html.strip():
                     search_suggestions.append(html)
         elif step_type:
-            blocks.append({"type": "step", "step_type": step_type})
+            assets.blocks.append({"type": "step", "step_type": step_type})
 
-    output_image = getattr(interaction, "output_image", None)
-    if not normal_images and output_image is not None:
-        _consume_interaction_content(
-            item=output_image,
-            is_thought=False,
-            normal_images=normal_images,
-            thinking_images=thinking_images,
-            artifacts=artifacts,
-            normal_seen=normal_seen,
-            thought_seen=thought_seen,
-            thought_chunks=thought_chunks,
-            answer_chunks=answer_chunks,
-            blocks=blocks,
-            citations=citations,
-            diagnostics=parse_diagnostics,
-        )
-
-    image_batch, omitted_normal = _compatible_batch(normal_images)
-    thinking_image_batch, omitted_thinking = _compatible_batch(thinking_images)
-    messages: list[str] = []
-    if not normal_images:
-        if thinking_images:
-            image_batch = thinking_images[0]
-            messages.append(
-                "No final image was returned; the first thought image is exposed on the legacy image output."
-            )
-        else:
-            image_batch = blank_image_tensor()
-            messages.extend(NO_IMAGE_MESSAGES)
-    if not thinking_images:
-        thinking_image_batch = blank_image_tensor()
-    if omitted_normal:
-        messages.append(
-            f"{omitted_normal} differently sized final image(s) were omitted from the legacy batch."
-        )
-    if omitted_thinking:
-        messages.append(
-            f"{omitted_thinking} differently sized thought image(s) were omitted from the legacy batch."
-        )
-    messages.extend(parse_diagnostics)
+    # output_image is an SDK convenience view of an item already in model_output.
+    if not any(not a.is_thought for a in assets.artifacts):
+        output_image = getattr(interaction, "output_image", None)
+        if output_image is not None:
+            consume(output_image)
+    image_batch, thinking_image_batch, messages = assets.batches()
 
     response_text = "\n".join(answer_chunks).strip()
     if not response_text:
@@ -1190,13 +1255,14 @@ def parse_interaction_response(
         "usage": usage or {},
     }
     interaction_id = str(getattr(interaction, "id", "") or "")
-    content_pipe = _build_content_pipe(blocks=blocks, artifacts=artifacts)
+    content_pipe = _build_content_pipe(blocks=assets.blocks, artifacts=assets.artifacts)
     return ParsedGeminiResponse(
         image_batch=image_batch,
         thinking_image_batch=thinking_image_batch,
         thinking_process="\n".join(thought_chunks).strip() or THINKING_PROCESS_DEFAULT,
         system_messages=system_messages.strip() or SYSTEM_MESSAGES_DEFAULT,
-        image_artifacts=tuple(artifacts),
+        image_artifacts=tuple(assets.artifacts),
+        asset_notes="\n".join(assets.diagnostics),
         response_text=response_text,
         grounding_metadata_json=json.dumps(grounding, ensure_ascii=False, indent=2),
         content_pipe=content_pipe,
@@ -1266,7 +1332,38 @@ def _build_generate_content_config(
     person_generation: str,
     prominent_people: str,
     preflight_messages: list[str],
+    image_options: dict[str, Any] | None = None,
 ) -> Any:
+    if image_options is None:
+        image_options = _legacy_generate_image_options(
+            provider_id, selection, vertex_output_mime_type, output_compression_quality,
+            person_generation, prominent_people, preflight_messages,
+        )
+    config_kwargs: dict[str, Any] = {
+        "response_modalities": ["IMAGE"] if response_mode == "image_only" else ["TEXT", "IMAGE"],
+        "image_config": types.ImageConfig(**image_options),
+        "system_instruction": system_instructions or None,
+    }
+    config_kwargs.update(_build_sampling_config(
+        provider_id=provider_id, model_id=selection.model_id,
+        seed=seed, temperature=temperature, top_p=top_p,
+    ))
+    prefix = str(selection.values.get("vertex_output_uri_prefix", "")).strip()
+    if prefix:
+        config_kwargs["generation_output_config"] = {"output_uri_prefix": prefix}
+    tools = _build_generate_content_tools(selection)
+    if tools:
+        config_kwargs["tools"] = tools
+    if selection.values.get("operation") != "upscale":
+        thinking_config = _build_generate_content_thinking_config(selection)
+        if thinking_config is not None:
+            config_kwargs["thinking_config"] = thinking_config
+    return types.GenerateContentConfig(**config_kwargs)
+
+
+def _legacy_generate_image_options(provider_id, selection, vertex_output_mime_type,
+                                   output_compression_quality, person_generation,
+                                   prominent_people, preflight_messages):
     image_config_kwargs: dict[str, Any] = {
         "aspect_ratio": selection.values["aspect_ratio"],
     }
@@ -1323,24 +1420,7 @@ def _build_generate_content_config(
                 "DynamicCombo prominent_people is ignored by the Gemini API."
             )
 
-    config_kwargs: dict[str, Any] = {
-        "response_modalities": ["IMAGE"]
-        if response_mode == "image_only"
-        else ["TEXT", "IMAGE"],
-        "image_config": types.ImageConfig(**image_config_kwargs),
-        "system_instruction": system_instructions or None,
-    }
-    config_kwargs.update(_build_sampling_config(
-        provider_id=provider_id, model_id=selection.model_id,
-        seed=seed, temperature=temperature, top_p=top_p,
-    ))
-    tools = _build_generate_content_tools(selection)
-    if tools:
-        config_kwargs["tools"] = tools
-    thinking_config = _build_generate_content_thinking_config(selection)
-    if thinking_config is not None:
-        config_kwargs["thinking_config"] = thinking_config
-    return types.GenerateContentConfig(**config_kwargs)
+    return image_config_kwargs
 
 
 def _build_interaction_kwargs(
@@ -1359,20 +1439,23 @@ def _build_interaction_kwargs(
     temperature: float | None,
     top_p: float | None,
     vertex_output_mime_type: str,
+    image_options: dict[str, Any] | None = None,
+    person_generation: str = "default",
+    prominent_people: str = "default",
 ) -> dict[str, Any]:
     input_blocks: list[dict[str, Any]] = []
     for reference in references:
         reference_instruction = _build_reference_instruction(reference)
         if reference_instruction:
             input_blocks.append({"type": "text", "text": reference_instruction})
-        image_bytes, mime_type = _tensor_to_png_bytes(reference["image"])
-        input_blocks.append(
-            {
-                "type": "image",
-                "data": base64.b64encode(image_bytes).decode("ascii"),
-                "mime_type": mime_type,
-            }
-        )
+        image_bytes = reference.get("png")
+        if image_bytes is None:
+            image_bytes, _ = _tensor_to_png_bytes(reference["image"], preserve_alpha=image_options is not None)
+        block = {"type": "image", "data": base64.b64encode(image_bytes).decode("ascii"),
+                 "mime_type": "image/png"}
+        if "reference_type" in reference:
+            block["annotations"] = [{"type": "image_metadata", "reference_type": reference["reference_type"]}]
+        input_blocks.append(block)
     for file_item in files:
         input_blocks.append(
             {
@@ -1391,7 +1474,8 @@ def _build_interaction_kwargs(
         else:
             video_block["data"] = base64.b64encode(video_input["data"]).decode("ascii")
         input_blocks.append(video_block)
-    input_blocks.append({"type": "text", "text": prompt})
+    if prompt or selection.values.get("operation") != "upscale":
+        input_blocks.append({"type": "text", "text": prompt})
 
     image_format: dict[str, Any] = {
         "type": "image",
@@ -1407,6 +1491,11 @@ def _build_interaction_kwargs(
             image_format["mime_type"] = selected_mime
     elif provider_id == "vertex" and vertex_output_mime_type != "default":
         image_format["mime_type"] = vertex_output_mime_type
+    if image_options is not None:
+        image_format = {"type": "image", **image_options}
+        prefix = str(selection.values.get("vertex_output_uri_prefix", "")).strip()
+        if prefix:
+            image_format.update(delivery="uri", gcs_uri=prefix)
 
     response_format: Any = image_format
     if response_mode == "text_and_image":
@@ -1417,15 +1506,27 @@ def _build_interaction_kwargs(
         seed=seed, temperature=temperature, top_p=top_p,
     )
     thinking_level = selection.values.get("thinking_level")
-    if thinking_level:
+    operation = selection.values.get("operation")
+    if thinking_level and operation != "upscale":
         generation_config["thinking_level"] = str(thinking_level).lower()
         generation_config["thinking_summaries"] = (
             "auto" if selection.values.get("include_thoughts") else "none"
         )
+    if image_options is not None:
+        config = {}
+        if operation in {"upscale", "svg"}:
+            config["task"] = "upscale" if operation == "upscale" else "svg_layering"
+        if provider_id == "vertex" and operation == "generate":
+            if person_generation != "default":
+                config["person_generation"] = person_generation.lower()
+            if prominent_people != "default":
+                config["prominent_people"] = prominent_people
+        if config:
+            generation_config["image_config"] = config
 
     kwargs: dict[str, Any] = {
         "model": selection.model_id,
-        "input": input_blocks,
+        "input": input_blocks or None,
         "store": conversation_mode == "stateful",
         "system_instruction": system_instructions or None,
         "response_format": response_format,
@@ -1436,6 +1537,8 @@ def _build_interaction_kwargs(
         kwargs["tools"] = tools
     if previous_interaction_id:
         kwargs["previous_interaction_id"] = previous_interaction_id
+    if image_options is not None and provider_id == "aistudio":
+        kwargs["extra_headers"] = {"Api-Revision": "2026-05-20"}
     return {key: value for key, value in kwargs.items() if value is not None}
 
 
@@ -1445,13 +1548,22 @@ def _build_generate_content_contents(
     references: tuple[dict[str, Any], ...],
     files: tuple[dict[str, Any], ...],
     video_input: dict[str, Any] | None,
+    preserve_alpha: bool = False,
+    prompt_last: bool = False,
 ) -> list[Any]:
-    contents: list[Any] = [prompt]
+    contents: list[Any] = []
     for reference in references:
         reference_instruction = _build_reference_instruction(reference)
         if reference_instruction:
             contents.append(reference_instruction)
-        contents.append(_tensor_to_pil(reference["image"]))
+        if "reference_type" in reference:
+            data = reference.get("png")
+            if data is None:
+                data, _ = _tensor_to_png_bytes(reference["image"], preserve_alpha=preserve_alpha)
+            contents.append(types.Part(inline_data={"mime_type": "image/png", "data": data},
+                                       image_metadata={"reference_type": reference["reference_type"].upper()}))
+        else:
+            contents.append(_tensor_to_pil(reference["image"], preserve_alpha=preserve_alpha))
     for file_item in files:
         contents.append(
             types.Part.from_bytes(
@@ -1474,6 +1586,11 @@ def _build_generate_content_contents(
                     mime_type=video_input["mime_type"],
                 )
             )
+    if prompt:
+        if prompt_last:
+            contents.append(prompt)
+        else:
+            contents.insert(0, prompt)
     return contents
 
 
@@ -1741,17 +1858,19 @@ def _enum_value(enum_type: Any, member_name: str) -> Any:
         return member_name
 
 
-def _tensor_to_pil(image_tensor: torch.Tensor) -> Image.Image:
+def _tensor_to_pil(image_tensor: torch.Tensor, *, preserve_alpha: bool = False) -> Image.Image:
     if image_tensor.ndim != 4 or image_tensor.shape[0] < 1:
         raise ValueError("Reference IMAGE tensors must have shape [N,H,W,C].")
     frame = image_tensor[0]
-    image_np = np.clip(frame.detach().cpu().numpy() * 255.0, 0, 255).astype(np.uint8)
-    return Image.fromarray(image_np).convert("RGB")
+    pixels = np.clip(frame.detach().cpu().numpy() * 255.0, 0, 255)
+    if preserve_alpha:
+        return Image.fromarray(np.rint(pixels).astype(np.uint8))
+    return Image.fromarray(pixels.astype(np.uint8)).convert("RGB")
 
 
-def _tensor_to_png_bytes(image_tensor: torch.Tensor) -> tuple[bytes, str]:
+def _tensor_to_png_bytes(image_tensor: torch.Tensor, *, preserve_alpha: bool = False) -> tuple[bytes, str]:
     output = io.BytesIO()
-    _tensor_to_pil(image_tensor).save(output, format="PNG")
+    _tensor_to_pil(image_tensor, preserve_alpha=preserve_alpha).save(output, format="PNG")
     return output.getvalue(), "image/png"
 
 
@@ -1772,9 +1891,12 @@ def _decode_image_data(data: Any) -> bytes:
 
 def _image_part_to_tensor(
     image_bytes: bytes,
+    *,
+    preserve_alpha: bool = False,
 ) -> tuple[torch.Tensor, int | None, int | None]:
     opened = Image.open(io.BytesIO(image_bytes))
-    pil_image = opened.convert("RGB")
+    has_alpha = preserve_alpha and ("A" in opened.getbands() or "transparency" in opened.info)
+    pil_image = opened.convert("RGBA" if has_alpha else "RGB")
     size = getattr(pil_image, "size", None)
     if isinstance(size, tuple) and len(size) == 2:
         width, height = int(size[0]), int(size[1])
@@ -1792,8 +1914,14 @@ def _image_part_to_tensor(
 def _compatible_batch(images: list[torch.Tensor]) -> tuple[torch.Tensor, int]:
     if not images:
         return blank_image_tensor(), 0
-    expected_shape = tuple(images[0].shape[1:])
-    compatible = [image for image in images if tuple(image.shape[1:]) == expected_shape]
+    compatible = [image for image in images if image.shape[1:3] == images[0].shape[1:3]]
+    if len(compatible) == 1:
+        return compatible[0], len(images) - 1
+    if any(image.shape[-1] == 4 for image in compatible):
+        compatible = [
+            torch.cat((image, torch.ones_like(image[..., :1])), dim=-1) if image.shape[-1] == 3 else image
+            for image in compatible
+        ]
     return torch.cat(compatible, dim=0), len(images) - len(compatible)
 
 
@@ -1801,16 +1929,10 @@ def _consume_interaction_content(
     *,
     item: Any,
     is_thought: bool,
-    normal_images: list[torch.Tensor],
-    thinking_images: list[torch.Tensor],
-    artifacts: list[ParsedGeminiImageArtifact],
-    normal_seen: set[str],
-    thought_seen: set[str],
+    assets: _ResponseAssets,
     thought_chunks: list[str],
     answer_chunks: list[str],
-    blocks: list[dict[str, Any]],
     citations: list[dict[str, Any]],
-    diagnostics: list[str],
 ) -> None:
     content_type = str(getattr(item, "type", "") or "")
     if content_type == "text":
@@ -1819,7 +1941,7 @@ def _consume_interaction_content(
             (thought_chunks if is_thought else answer_chunks).append(text_value)
             serialized_annotations = _serialize_annotations(getattr(item, "annotations", None))
             citations.extend(serialized_annotations)
-            blocks.append(
+            assets.blocks.append(
                 {
                     "type": "text",
                     "text": text_value,
@@ -1828,59 +1950,12 @@ def _consume_interaction_content(
                 }
             )
     elif content_type == "image":
-        raw_data = getattr(item, "data", None)
-        if raw_data is None:
-            blocks.append(
-                {
-                    "type": "image_uri",
-                    "uri": str(getattr(item, "uri", "") or ""),
-                    "is_thought": is_thought,
-                }
-            )
-            return
-        try:
-            image_bytes = _decode_image_data(raw_data)
-            image_hash = hashlib.sha256(image_bytes).hexdigest()
-            seen = thought_seen if is_thought else normal_seen
-            if image_hash in seen:
-                return
-            seen.add(image_hash)
-            image_tensor, width, height = _image_part_to_tensor(image_bytes)
-            (thinking_images if is_thought else normal_images).append(image_tensor)
-            artifact_index = len(artifacts)
-            artifacts.append(
-                ParsedGeminiImageArtifact(
-                    mime_type=str(getattr(item, "mime_type", "") or "") or None,
-                    raw_bytes=image_bytes,
-                    sha256=image_hash,
-                    source="interaction_base64",
-                    is_thought=is_thought,
-                    sequence_index=len(blocks),
-                    width=width,
-                    height=height,
-                )
-            )
-            blocks.append(
-                {
-                    "type": "image",
-                    "artifact_index": artifact_index,
-                    "is_thought": is_thought,
-                }
-            )
-        except Exception as exc:
-            diagnostics.append(
-                "Malformed Interactions image block was skipped: "
-                f"{type(exc).__name__}: {exc}"
-            )
-            blocks.append(
-                {
-                    "type": "malformed_image",
-                    "is_thought": is_thought,
-                    "error": str(exc),
-                }
-            )
+        data = getattr(item, "data", None)
+        uri = getattr(item, "uri", None) or ""
+        if data is not None or uri:
+            assets.add(data, getattr(item, "mime_type", None), uri, is_thought, "interaction_base64")
     elif content_type:
-        blocks.append(
+        assets.blocks.append(
             {
                 "type": "unsupported_content",
                 "content_type": content_type,
@@ -1906,6 +1981,8 @@ def _build_content_pipe(
                 "sequence_index": artifact.sequence_index,
                 "width": artifact.width,
                 "height": artifact.height,
+                "uri": artifact.uri,
+                "role": artifact.role,
             }
         )
     return {

@@ -1,15 +1,37 @@
 # ComfyUI Burve Tools
 
-A collection of custom nodes for ComfyUI, focusing on integration with Google's Gemini AI models for image generation and more.
+Generate and edit images with Google AI Studio or Vertex AI inside ComfyUI. Version **3.2.0** adds Nano Banana 3 operations to the existing generation nodes, a helper for selecting layers and maps, and optional Illustrator SVG and Photoshop PSD exports.
 
 ## Nodes
 
-### Gemini Image — Nano Banana 2.1 update
+### Gemini Image — Nano Banana 3
 
-Both Google image-generation nodes now support **Nano Banana 2.1** (`gemini-nano-banana-2.1`), the default for newly created nodes. Existing model selections and saved workflows remain compatible. The catalog below describes the plugin's supported features, with the Nano Banana 2.1 update verified against Google's public documentation on **October 13, 2026**. See the [release notes](release_notes/2026-10-nano-banana-2.1.md) for the provider-specific details.
+Select **`gemini-nano-banana-3`** in **Burve Google Image Gen** or **Burve Google Image Gen (Vertex AI)** to choose an operation. New nodes still default to Nano Banana 2.1. The model and operation determine which controls and sockets appear. Switching operations remembers inactive connections in the saved workflow. Switching back restores the original wire if the source still exists.
+
+**Generation ID (local)** controls ComfyUI’s cache for Nano Banana 3. Leave it fixed to try different layer indices or map colors with a cached result. Change it to request a fresh generation with the same prompt and settings. Google receives no sampling seed for this model.
+
+| Workflow | Inputs | Outputs |
+| --- | --- | --- |
+| Generate or edit | Prompt, optional source image and references, preset or custom dimensions | Generated image, with native alpha for transparent cutouts |
+| Masked edit | Source image, same-size binary mask, edit prompt | Image with the white region selected for editing |
+| Upscale | Source image batch or a supported previous interaction, target resolution | One enlarged image per source, in order |
+| Cutout or layers | Source image and optional subject description | Transparent cutouts or aligned background and foreground layers |
+| Editable SVG | Design prompt and optional reference | Layered SVG with editable text and embedded raster artwork, plus a flattened PNG preview when supplied |
+| Segmentation, depth or normals | Source image | Lossless map for use in ComfyUI |
+
+Connect `generated_image_pipe` to **Burve Gemini Asset** to pick a layer by its zero-based index. Its `IMAGE` output carries RGB and its `MASK` output carries opacity, with white for an opaque subject. In segmentation mode, enter an object's `#RRGGBB` color to select it as a mask. Depth mode returns a grayscale `IMAGE` with 0 m black and 50 m or farther white. Normals mode returns the original RGB normal map. Multiple helpers reuse the same generation. Connect the pipe and the generator's `image` output to **Burve Save Generated Image** to save original files, including editable SVGs and PNGs with alpha.
+
+Model capabilities and limits are documented in the [Gemini API guide](https://aistudio.google.com/docs/image-generation) and the [Vertex AI model reference](https://docs.cloud.google.com/gemini/platform/models/gemini/nano-banana-3).
+
+For Adobe Illustrator, turn on **Save Illustrator SVG copy** in **Burve Save Generated Image**. Each original SVG in the connected `generated_image_pipe` gets a sibling named `*_Illustrator.svg`. The copy uses XLink references for embedded images and reusable elements and keeps text editable. Both SVG paths appear in `saved_files`. This option defaults to off.
+
+For Photoshop, turn on **Save layered PSD** in the same saver. When a run saves two or more final PNGs, it also writes `*_Layers.psd` beside the first PNG and reports its path in `saved_files`. The first PNG is the bottom layer. Later PNGs stack above it in output order with their transparency preserved. For Nano Banana layers, connect `generated_image_pipe` to use the original PNGs. The option also works with a regular ComfyUI image batch. The PSD uses 8-bit RGB with alpha and retains each layer’s size at the top-left of the canvas. This option defaults to off.
+
+**Verification.** Run `python -m unittest discover` and `node --test tests_js/*.test.js` for the node and frontend suites. Run `python -m unittest discover -s tests -p test_nb3_provider.py` separately to check both providers with the real Google SDK and a local test transport. To exercise workflow save and reopen, set `COMFY_TEST_URL` and `COMFY_TEST_CDP` to an isolated ComfyUI server and disposable Chromium session. The test builds its own graph. Git ignores exported workflow JSON files.
 
 | Model ID | Lifecycle | Output sizes | Search / thinking / video | Reference limits | Vertex location |
 | --- | --- | --- | --- | --- | --- |
+| `gemini-nano-banana-3` | Stable | `1K`, `2K`, `4K`, `8K`, custom | Web and image search, configurable thinking and video for supported operations | Up to 14 recommended for generation | `global` |
 | `gemini-nano-banana-2.1` | Stable; new-node default | `1K`, `2K`, `4K` | Web + image search; `MINIMAL`/`MEDIUM`/`HIGH` thinking, default `MEDIUM`; video-to-image | 14 total; up to 10 object and 4 character | `global` |
 | `gemini-3.1-flash-image` | Deprecated; no shutdown date announced | `512`, `1K`, `2K`, `4K` | Web + image search; `MINIMAL`/`HIGH` thinking; video-to-image | 14 total; up to 10 object and 4 character | `global` |
 | `gemini-3-pro-image` | Stable | `1K`, `2K`, `4K` | Web search; implicit model-managed thinking; interleaved text/image | 14 total; up to 6 object, 5 character, and 3 style | `global` |
@@ -20,7 +42,7 @@ Saved `gemini-3.1-flash-image-preview` and `gemini-3-pro-image-preview` selectio
 
 ### 1. Burve Google Image Gen
 
-The AI Studio node supports GenerateContent and the Interactions API. Its existing node ID, original input order, and first five outputs remain compatible with saved workflows.
+The AI Studio node supports GenerateContent and the Interactions API. Saved workflows retain their node ID, original input order and all nine output positions.
 
 #### Shared Gemini inputs
 
@@ -30,12 +52,14 @@ These inputs are present on both Google image nodes:
 | --- | --- | --- |
 | `prompt` | `STRING` | Image-generation or editing request. Ignored when `character_pipe` is connected. |
 | `model` | DynamicCombo | Selects the model and exposes only that model's supported fields. |
-| `seed` | `INT` | Generation seed with ComfyUI's after-generate control. Nano Banana 2.1 on Vertex omits it from the API request and reports that it is ignored. |
+| `seed` | `INT` | For Nano Banana 3, this is the local generation ID. Other models use ComfyUI's after-generate control. Nano Banana 2.1 on Vertex omits the seed from the API request and reports that it is ignored. |
 | `system_instructions` | `STRING`, optional | Higher-level model instructions. Ignored when `character_pipe` is connected. |
 | `reference_images` | `IMAGE_LIST`, optional | Legacy unlabelled image references, normally created by **Burve Image Reference Pack**. |
 | `character_pipe` | `CHARACTER_GEN_PIPE`, optional | One-cable prompt, instructions, references, and planner metadata from **Burve Character Planner**. It overrides direct prompt/instruction/reference inputs. |
+| `source_image` | `IMAGE`, optional | Source for Nano Banana 3 editing, extraction, maps or upscaling. Upscaling also accepts a batch. |
+| `mask` | `MASK`, optional | Nano Banana 3 masked edit. Connect the full-size image and matching mask from **Burve Crop + Mask Load**. Mask values of 0.5 or greater select pixels for editing. |
 | `aspect_ratio_override` | `STRING`, optional | Overrides the model's nested `aspect_ratio`; intended for **Burve Crop + Mask Load** or **Burve Image Info**. Unsupported ratios fail before the API call. |
-| `request_timeout_seconds` | `INT`, `10..1800`, default `120` | Overall request budget, including GenerateContent retries. |
+| `request_timeout_seconds` | `INT`, `0` or `10..1800` | Automatic (`0`) gives Vertex SVG 600 seconds. AI Studio SVG, raster layers, 8K output, and 4K upscaling or high thinking get 300 seconds on Nano Banana 3. Other operations get 120 seconds. A positive value overrides the automatic budget. |
 | `retry_attempts` | `INT`, `1..10`, default `5` | Total GenerateContent attempts for transient failures; `1` disables retries. Interactions are never automatically retried. |
 | `api_mode` | `auto`, `generate_content`, `interactions` | Chooses the Google API surface. `auto` is recommended. |
 | `response_mode` | `text_and_image`, `image_only` | Requests text plus image or image-only output. |
@@ -55,6 +79,7 @@ Reference precedence is **Character Generation Pipe → Gemini Reference Pack �
 
 | Model | Nested fields |
 | --- | --- |
+| `gemini-nano-banana-3` | `operation`, size or custom dimensions, aspect ratio, background, output format, search and thinking as supported by the selected operation |
 | `gemini-nano-banana-2.1` | `aspect_ratio`, `resolution`, `search_mode`, `thinking_level`, `include_thoughts`, `output_mime_type` |
 | `gemini-3.1-flash-image` | `aspect_ratio`, `resolution`, `search_mode`, `thinking_level`, `include_thoughts`, `output_mime_type`, `prominent_people` |
 | `gemini-3-pro-image` | `aspect_ratio`, `resolution`, `search_mode`, `output_mime_type` |
@@ -67,10 +92,14 @@ Nano Banana 2.1 defaults to `resolution=1K` and does not accept `512`. Its neste
 
 #### API routing and storage
 
-| Provider | Nano Banana 2.1 in `auto` | Flash 3.1 / Pro in `auto` | Flash Lite / 2.5 in `auto` | Explicit Interactions |
+| Provider | Nano Banana 3 / 2.1 in `auto` | Flash 3.1 / Pro in `auto` | Flash Lite / 2.5 in `auto` | Explicit Interactions |
 | --- | --- | --- | --- | --- |
-| AI Studio | Interactions | Interactions | GenerateContent | Nano Banana 2.1, Flash 3.1, and Pro |
-| Vertex AI | GenerateContent | GenerateContent | GenerateContent | Experimental; Flash 3.1 and Pro only |
+| AI Studio | Interactions | Interactions | GenerateContent | Nano Banana 3, Nano Banana 2.1, Flash 3.1 and Pro |
+| Vertex AI | GenerateContent | GenerateContent | GenerateContent | Nano Banana 3, plus experimental support for Flash 3.1 and Pro |
+
+Use AI Studio Interactions for Nano Banana 3 layers and perception maps. This route can explicitly request lossless PNG. On Vertex, both API routes support these operations on the global endpoint. Selecting a stateful Nano Banana 3 conversation with Vertex `auto` uses Interactions.
+
+For large Vertex results, set `vertex_output_uri_prefix` to an existing `gs://bucket/prefix/` where the service can write. Leaving it blank uses the provider’s default delivery. The generation node reads returned Cloud Storage objects with the ComfyUI process’s Google credentials and passes their original bytes to the saver. If a download fails, the original URI and diagnostic remain available.
 
 Nano Banana 2.1 supports explicit GenerateContent on both providers. Vertex 2.1 rejects Interactions and stateful continuation locally; AI Studio 2.1 supports stored Interactions and continuation with the existing interaction pipe.
 
@@ -90,7 +119,7 @@ The Vertex node has all shared inputs above plus these Vertex-specific controls:
 | `person_generation` | `default`, `ALLOW_ALL`, `ALLOW_ADULT`, `ALLOW_NONE` | Vertex GenerateContent person-generation policy. |
 | `prominent_people` | `default`, `allow`, `block` | Vertex GenerateContent prominent/public-person policy. `ALLOW_NONE` person generation takes precedence. |
 
-The node authenticates with `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`, and Google credentials / ADC. It never reads `GEMINI_API_KEY`. Explicit Vertex Interactions remains experimental; `auto` uses GenerateContent.
+The node authenticates with `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`, and Google credentials / ADC. It never reads `GEMINI_API_KEY`. Vertex `auto` uses GenerateContent for stateless requests.
 
 Nano Banana 2.1 on Vertex does not support sampling parameters. The plugin retains the shared `seed`, `temperature`, and `top_p` widgets for workflow compatibility, omits those values from Vertex 2.1 requests, and explains this in `system_messages`. AI Studio sampling behavior and all older-model behavior remain unchanged. Vertex 2.1 supports the existing person-generation and prominent-people controls and JPEG compression quality. The broader image-input MIME support is separate from selectable output formats.
 
@@ -213,9 +242,11 @@ Saves Gemini outputs while preserving the original response encoding whenever ra
     *   `image`: Standard `IMAGE` fallback/batch from either Gemini node.
     *   `filename_prefix`: Output filename prefix; default `Burve`.
     *   `generated_image_pipe` (Optional): `GENERATED_IMAGE_PIPE` v1 or v2 from either Gemini node.
+    *   **Save Illustrator SVG copy** writes an additional `*_Illustrator.svg` for each original SVG.
+    *   **Save layered PSD** stacks two or more final PNGs in output order into one `*_Layers.psd`. Both checkboxes default to off and run locally.
 *   **Output**: `saved_files` (`STRING`) listing saved paths, format fallbacks, skipped artifacts, and pipe notes.
 *   **Behavior**:
-    *   With a v2 pipe, supported PNG, JPEG, WebP, HEIC, and HEIF bytes are written exactly as returned by Google.
+    *   With a v2 pipe, PNG, JPEG, WebP, HEIC, HEIF, and SVG files retain their original bytes.
     *   Final artifacts are preferred over thought artifacts. If no final exists, available thought artifacts can still be saved.
     *   Mixed-size or non-batched artifacts are saved individually instead of being lost from the legacy `IMAGE` batch.
     *   If raw bytes or a supported MIME type are unavailable, the matching `IMAGE` frame is saved as PNG with normal ComfyUI prompt metadata.
@@ -418,11 +449,11 @@ Example `plan_overrides_json` fallback:
 2.  Install the required dependencies:
     ```bash
     cd ComfyUI_Burve_Tools
-    pip install -r requirements.txt
+    python -m pip install -r requirements.txt
     ```
     (Note: You may need to use the `pip` associated with your ComfyUI python environment, e.g., `python_embeded/python.exe -m pip install ...` if using the portable version).
 3.  Use ComfyUI `>=0.4.0`. This is the first tagged release containing the native V3 `VIDEO`/`VideoInput` interface used by the Gemini video socket, along with the required DynamicCombo API.
-4.  This release requires `google-genai>=2.13.0,<3` and `pillow-heif>=0.18.0,<2`. Compatibility is checked by required SDK symbols and the Interactions client surface, not by rejecting SDK major version 2.
+4.  When upgrading to 3.2.0, rerun the requirements command in ComfyUI’s Python environment. It installs the Google Gen AI SDK 3.8 or later in the 3.x series and `psd-tools` for Photoshop export. Restart ComfyUI and reload the frontend to see the new controls.
 
 ## Authentication Setup
 

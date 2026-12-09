@@ -7,8 +7,8 @@ from typing import Any
 from comfy_api.latest import ComfyExtension, IO
 
 try:
+    from .gemini_assets import ASSET_MODES, select_gemini_asset
     from .gemini_image_service import (
-        DEFAULT_REQUEST_TIMEOUT_SECONDS,
         DEFAULT_RETRY_ATTEMPTS,
         GROUNDING_RENDERER_VERSION,
         GEMINI_IMAGE_MODEL_SPECS,
@@ -37,8 +37,8 @@ try:
         BurveVertexImageGen,
     )
 except ImportError:
+    from gemini_assets import ASSET_MODES, select_gemini_asset
     from gemini_image_service import (
-        DEFAULT_REQUEST_TIMEOUT_SECONDS,
         DEFAULT_RETRY_ATTEMPTS,
         GROUNDING_RENDERER_VERSION,
         GEMINI_IMAGE_MODEL_SPECS,
@@ -414,12 +414,12 @@ def _gemini_inputs(provider_id):
         ),
         IO.Int.Input(
             "request_timeout_seconds",
-            default=DEFAULT_REQUEST_TIMEOUT_SECONDS,
-            min=10,
+            default=0,
+            min=0,
             max=1800,
             optional=True,
             advanced=True,
-            tooltip="Overall timeout budget for the Gemini request, in seconds.",
+            tooltip="0 uses the operation’s default (120, 300, or 600 seconds). Vertex SVG uses 600. Set 10–1800 to override.",
         ),
         IO.Int.Input(
             "retry_attempts",
@@ -532,6 +532,10 @@ def _gemini_inputs(provider_id):
                 ),
             ]
         )
+    inputs.extend([
+        IO.Image.Input("source_image", optional=True, tooltip="Nano Banana 3 source image or batch to upscale."),
+        IO.Mask.Input("mask", optional=True, tooltip="Masked edit area. White selects the pixels to edit."),
+    ])
     return inputs
 
 
@@ -575,7 +579,7 @@ class BurveGoogleImageGenV3(IO.ComfyNode):
         reference_images=None,
         character_pipe=None,
         aspect_ratio_override="",
-        request_timeout_seconds=DEFAULT_REQUEST_TIMEOUT_SECONDS,
+        request_timeout_seconds=0,
         retry_attempts=DEFAULT_RETRY_ATTEMPTS,
         api_mode="auto",
         response_mode="text_and_image",
@@ -588,6 +592,8 @@ class BurveGoogleImageGenV3(IO.ComfyNode):
         temperature=1.0,
         top_p=0.95,
         grounding_renderer="",
+        source_image=None,
+        mask=None,
     ):
         node = BurveGoogleImageGen()
         result = node.generate_image(
@@ -611,6 +617,8 @@ class BurveGoogleImageGenV3(IO.ComfyNode):
             temperature=temperature,
             top_p=top_p,
             grounding_renderer=grounding_renderer,
+            source_image=source_image,
+            mask=mask,
         )
         return IO.NodeOutput(
             *result,
@@ -639,7 +647,7 @@ class BurveVertexImageGenV3(IO.ComfyNode):
         reference_images=None,
         character_pipe=None,
         aspect_ratio_override="",
-        request_timeout_seconds=DEFAULT_REQUEST_TIMEOUT_SECONDS,
+        request_timeout_seconds=0,
         retry_attempts=DEFAULT_RETRY_ATTEMPTS,
         api_mode="auto",
         response_mode="text_and_image",
@@ -657,6 +665,8 @@ class BurveVertexImageGenV3(IO.ComfyNode):
         output_compression_quality=90,
         person_generation="default",
         prominent_people="default",
+        source_image=None,
+        mask=None,
     ):
         node = BurveVertexImageGen()
         result = node.generate_image(
@@ -685,11 +695,36 @@ class BurveVertexImageGenV3(IO.ComfyNode):
             output_compression_quality=output_compression_quality,
             person_generation=person_generation,
             prominent_people=prominent_people,
+            source_image=source_image,
+            mask=mask,
         )
         return IO.NodeOutput(
             *result,
             ui=_grounding_ui(result),
         )
+
+
+class BurveGeminiAsset(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="BurveGeminiAsset",
+            display_name="Burve Gemini Asset",
+            category=BurveGoogleImageGen.CATEGORY,
+            inputs=[
+                IO.Custom("GENERATED_IMAGE_PIPE").Input("generated_image_pipe"),
+                IO.Combo.Input("mode", options=list(ASSET_MODES), default="layer"),
+                IO.Int.Input("layer_index", default=0, min=0, max=2147483647,
+                             tooltip="Zero-based position among final raster images."),
+                IO.String.Input("object_color", default="#ff0000",
+                                tooltip="Object color to select from an instance segmentation map."),
+            ],
+            outputs=[IO.Image.Output(id="image"), IO.Mask.Output(id="mask")],
+        )
+
+    @classmethod
+    def execute(cls, generated_image_pipe, mode="layer", layer_index=0, object_color="#ff0000"):
+        return IO.NodeOutput(*select_gemini_asset(generated_image_pipe, mode, layer_index, object_color))
 
 
 NON_GEMINI_V3_NODES = [
@@ -710,6 +745,7 @@ class BurveExtension(ComfyExtension):
         return [
             BurveGoogleImageGenV3,
             BurveVertexImageGenV3,
+            BurveGeminiAsset,
             *NON_GEMINI_V3_NODES,
         ]
 

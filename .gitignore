@@ -2,3 +2,10 @@
 __pycache__/
 *.py[cod]
 output/
+
+# ComfyUI exports workflows and API prompts as arbitrarily named JSON files.
+# Only these shipped configuration files belong in the repository.
+*.json
+!/character_planner_presets.json
+!/prompts.json
+!/system_instructions.json
