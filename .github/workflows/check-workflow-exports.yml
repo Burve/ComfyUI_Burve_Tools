@@ -1,0 +1,17 @@
+name: Check for workflow exports
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  check-exports:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check tracked JSON against repository ignore rules
+        run: |
+          exports=$(git ls-files --cached --ignored --exclude-per-directory=.gitignore -- '*.json')
+          if [ -n "$exports" ]; then
+            echo "Remove local JSON exports from the Git index:"
+            printf '%s\n' "$exports"
+            exit 1
+          fi

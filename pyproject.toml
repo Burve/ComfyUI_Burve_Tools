@@ -1,7 +1,7 @@
 [project]
 name = "burve_tools"
-description = "A ComfyUI node pack for stable Gemini image generation on AI Studio and Vertex AI, GenerateContent and Interactions workflows, multimodal references/documents/video, search grounding, exact output-format preservation, interactive crop-and-mask editing, character planning, prompt tools, and image utilities."
-version = "3.1.0"
+description = "ComfyUI nodes for Gemini image generation on AI Studio and Vertex AI. Includes Nano Banana 3 image editing, transparent layers, editable SVGs, layered PSD export, perception maps, crop and mask editing, and prompt tools."
+version = "3.2.0"
 license = {file = "LICENSE"} 
 # classifiers = [
 #     # For OS-independent nodes (works on all operating systems)
@@ -20,7 +20,7 @@ license = {file = "LICENSE"}
 #     "Environment :: GPU :: Apple Metal",    # Apple Metal support
 # ]
 
-dependencies = ["google-genai>=2.13.0,<3", "pillow", "pillow-heif>=0.18.0,<2"]
+dependencies = ["google-genai>=3.8.0,<4", "pillow", "pillow-heif>=0.18.0,<2", "psd-tools>=1.27,<2"]
 
 [project.urls]
 Repository = "https://github.com/Burve/ComfyUI_Burve_Tools"

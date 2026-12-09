@@ -24,6 +24,9 @@ except ImportError:
     folder_paths = None
 
 try:
+    from .gemini_assets import ASSET_EXTENSIONS, download_gemini_asset, save_illustrator_svg_copy
+    from .layered_psd import save_layered_psd as write_layered_psd
+    from .nano_banana import MODEL_ID as NANO_BANANA_3, selected_size as nano_banana_size
     from .gemini_image_service import (
         BACKOFF_EXP_BASE,
         BACKOFF_INITIAL_DELAY_SECONDS,
@@ -61,6 +64,9 @@ try:
         prepare_gemini_request,
     )
 except ImportError:
+    from gemini_assets import ASSET_EXTENSIONS, download_gemini_asset, save_illustrator_svg_copy
+    from layered_psd import save_layered_psd as write_layered_psd
+    from nano_banana import MODEL_ID as NANO_BANANA_3, selected_size as nano_banana_size
     from gemini_image_service import (
         BACKOFF_EXP_BASE,
         BACKOFF_INITIAL_DELAY_SECONDS,
@@ -176,7 +182,8 @@ class GeminiRequestTimeoutError(RuntimeError):
 
 class GeminiRequestRetryExhaustedError(RuntimeError):
     def __init__(self, attempts_made, last_error):
-        super().__init__(f"Request failed after {attempts_made} attempts.")
+        unit = "attempt" if attempts_made == 1 else "attempts"
+        super().__init__(f"Request failed after {attempts_made} {unit}.")
         self.attempts_made = attempts_made
         self.last_error = last_error
 
@@ -218,8 +225,8 @@ class BurveGoogleImageGenBase:
                 "request_timeout_seconds": (
                     "INT",
                     {
-                        "default": DEFAULT_REQUEST_TIMEOUT_SECONDS,
-                        "min": 10,
+                        "default": 0,
+                        "min": 0,
                         "max": 1800,
                         "advanced": True,
                     },
@@ -284,6 +291,8 @@ class BurveGoogleImageGenBase:
                     ["default", "allow", "block"],
                     {"default": "default", "advanced": True},
                 ),
+                "source_image": ("IMAGE",),
+                "mask": ("MASK",),
             },
         }
 
@@ -315,7 +324,7 @@ class BurveGoogleImageGenBase:
     def _get_provider_auth_error(self):
         raise NotImplementedError
 
-    def _build_client(self, effective_location=""):
+    def _build_client(self, effective_location="", *, model_id="", api_mode=""):
         raise NotImplementedError
 
     def _get_configured_location(self):
@@ -424,6 +433,7 @@ class BurveGoogleImageGenBase:
         reference_images=None,
         reference_pack=None,
         character_pipe=None,
+        require_prompt=True,
     ):
         normalized_pipe = self._normalize_character_pipe(character_pipe)
         direct_prompt_present = self._is_non_empty_text(prompt)
@@ -434,7 +444,7 @@ class BurveGoogleImageGenBase:
 
         if normalized_pipe is not None:
             resolved_prompt = normalized_pipe["prompt"]
-            if not self._is_non_empty_text(resolved_prompt):
+            if require_prompt and not self._is_non_empty_text(resolved_prompt):
                 raise ValueError("Prompt is empty. Provide a prompt or connect character_pipe.")
 
             resolved_system_instructions = normalized_pipe["system_instructions"]
@@ -453,7 +463,7 @@ class BurveGoogleImageGenBase:
             )
         else:
             resolved_prompt = prompt
-            if not self._is_non_empty_text(resolved_prompt):
+            if require_prompt and not self._is_non_empty_text(resolved_prompt):
                 raise ValueError("Prompt is empty. Provide a prompt or connect character_pipe.")
 
             if direct_system_present:
@@ -507,15 +517,6 @@ class BurveGoogleImageGenBase:
         planner_block = f"Planner summary:\n{planner_summary}"
         return self._append_message_block(system_messages, planner_block)
 
-    def _mime_type_to_extension(self, mime_type):
-        return {
-            "image/png": "png",
-            "image/jpeg": "jpg",
-            "image/webp": "webp",
-            "image/heic": "heic",
-            "image/heif": "heif",
-        }.get(mime_type)
-
     def _empty_generated_image_pipe(self, model_id, note=""):
         return {
             "kind": GENERATED_IMAGE_PIPE_KIND,
@@ -528,6 +529,7 @@ class BurveGoogleImageGenBase:
             "grounding_metadata_json": "{}",
             "content_blocks": [],
             "items": [],
+            "generation_failed": True,
             "notes": note or "",
         }
 
@@ -554,7 +556,7 @@ class BurveGoogleImageGenBase:
         items = []
         for artifact in artifacts:
             mime_type = getattr(artifact, "mime_type", None)
-            extension = self._mime_type_to_extension(mime_type)
+            extension = ASSET_EXTENSIONS.get(mime_type)
             raw_bytes = getattr(artifact, "raw_bytes", None)
             source = getattr(artifact, "source", "unavailable")
             items.append(
@@ -568,6 +570,8 @@ class BurveGoogleImageGenBase:
                     "sequence_index": int(getattr(artifact, "sequence_index", 0)),
                     "width": getattr(artifact, "width", None),
                     "height": getattr(artifact, "height", None),
+                    "uri": getattr(artifact, "uri", ""),
+                    "role": getattr(artifact, "role", "image"),
                 }
             )
 
@@ -583,7 +587,7 @@ class BurveGoogleImageGenBase:
             "grounding_metadata_json": parsed_response.grounding_metadata_json,
             "content_blocks": list(parsed_response.content_pipe.get("blocks", [])),
             "items": items,
-            "notes": "",
+            "notes": getattr(parsed_response, "asset_notes", ""),
         }
 
     def _normalize_generated_image_pipe(self, generated_image_pipe):
@@ -621,6 +625,8 @@ class BurveGoogleImageGenBase:
                     "sequence_index": int(item.get("sequence_index", index - 1)),
                     "width": item.get("width"),
                     "height": item.get("height"),
+                    "uri": str(item.get("uri", "")),
+                    "role": str(item.get("role", "image")),
                 }
             )
 
@@ -645,11 +651,24 @@ class BurveGoogleImageGenBase:
             "notes": notes,
         }
 
-    def _normalize_request_timeout_seconds(self, value):
+    def _normalize_request_timeout_seconds(self, value, model_settings):
         if not isinstance(value, int):
             raise ValueError("request_timeout_seconds must be an integer.")
+        if value == 0:
+            operation = model_settings.get("operation")
+            if operation == "svg" and self.PROVIDER_ID == "vertex":
+                return 600
+            if operation in ("svg", "layers"):
+                return 300
+            if operation:
+                size = nano_banana_size(model_settings)
+                if size == "8K" or (size == "4K" and (
+                    operation == "upscale" or model_settings.get("thinking_level") == "HIGH"
+                )):
+                    return 300
+            return DEFAULT_REQUEST_TIMEOUT_SECONDS
         if value < 10 or value > 1800:
-            raise ValueError("request_timeout_seconds must be between 10 and 1800.")
+            raise ValueError("request_timeout_seconds must be 0 (automatic) or between 10 and 1800.")
         return value
 
     def _normalize_retry_attempts(self, value):
@@ -859,6 +878,8 @@ class BurveGoogleImageGenBase:
         return str(error).strip()
 
     def _format_generation_error(self, error, request, request_timeout_seconds):
+        cause = getattr(error, "last_error", None) or error
+        rate_limited = 429 in (getattr(cause, "code", None), getattr(cause, "status_code", None))
         if isinstance(error, GeminiRequestTimeoutError):
             message = (
                 f"Error: Request timed out after {request_timeout_seconds}s waiting for "
@@ -866,18 +887,30 @@ class BurveGoogleImageGenBase:
             )
             if error.attempts_made:
                 message += f"\nAttempts completed: {error.attempts_made}."
-            if error.last_error is not None and str(error.last_error).strip():
+            if rate_limited:
+                message += "\nLast error: status 429, RESOURCE_EXHAUSTED."
+            elif error.last_error is not None and str(error.last_error).strip():
                 message += f"\nLast error: {error.last_error}"
         elif isinstance(error, GeminiRequestRetryExhaustedError):
             retry_detail = self._describe_retry_error(error.last_error)
-            message = f"Error: Request failed after {error.attempts_made} attempts."
+            message = f"Error: {error}"
             if retry_detail:
                 message += f"\nLast error: {retry_detail}"
+        elif rate_limited:
+            message = "Error: HTTP 429, RESOURCE_EXHAUSTED."
         else:
             message = f"Error: {str(error)}"
 
         if request is not None:
             message += f"\nAPI mode: {request.api_mode}."
+
+        if rate_limited:
+            if request is not None and request.effective_location:
+                message += f"\nEffective location: {request.effective_location}."
+            message += "\n" + self._rate_limit_guidance(cause)
+            if request is not None and request.model_id == NANO_BANANA_3:
+                message += "\nTo send a fresh request, change generation ID (local) before queuing again."
+            return message
 
         code = getattr(error, "code", None)
         if code == 404 and request is not None:
@@ -891,12 +924,54 @@ class BurveGoogleImageGenBase:
             )
 
         model_id = request.model_id if request is not None else ""
-        if model_id and "MINIMAL" in get_model_spec(model_id).thinking_levels:
+        if (getattr(request, "operation", None) == "svg" and request.provider_id == "vertex"
+                and (self._is_timeout_like_error(cause) or getattr(cause, "code", None) == 504
+                     or isinstance(error, GeminiRequestTimeoutError))):
+            message += (
+                f"\nVertex SVG generation on {request.effective_location} returned no file before the deadline. "
+                f"Request budget: {request_timeout_seconds}s. For a smaller conversion, set svg_resolution "
+                "to 1K and thinking_level to MINIMAL. To allow more time, increase request_timeout_seconds."
+            )
+        elif model_id and "MINIMAL" in get_model_spec(model_id).thinking_levels:
             message += (
                 "\nTry global location, lower resolution, MINIMAL thinking, or a "
                 "higher advanced timeout."
             )
         return message
+
+    @staticmethod
+    def _rate_limit_guidance(error):
+        payload = getattr(error, "details", None) or getattr(error, "body", None)
+        body = payload.get("error", payload) if isinstance(payload, dict) else {}
+        body = body if isinstance(body, dict) else {}
+        reason = body.get("message") or getattr(error, "message", None)
+        lines = [f"Google reported: {reason}"] if reason else []
+        retry_delay = None
+        for detail in body.get("details") or []:
+            if not isinstance(detail, dict):
+                continue
+            if detail.get("@type") == "type.googleapis.com/google.rpc.QuotaFailure":
+                for violation in detail.get("violations") or []:
+                    if isinstance(violation, dict):
+                        quota = " ".join(
+                            str(violation[key]) for key in ("quotaMetric", "quotaId", "description")
+                            if violation.get(key)
+                        )
+                        if quota:
+                            lines.append(f"Quota: {quota}")
+            elif detail.get("@type") == "type.googleapis.com/google.rpc.RetryInfo":
+                retry_delay = detail.get("retryDelay")
+        if retry_delay:
+            lines.append(f"Google's suggested retry delay: {retry_delay}.")
+        else:
+            headers = getattr(getattr(error, "response", None), "headers", {})
+            if headers and headers.get("Retry-After"):
+                lines.append(f"Google Retry-After: {headers['Retry-After']}")
+        lines.append(
+            "Shared capacity can be busy. Wait before retrying. "
+            "If Google names a quota, check that limit for your project."
+        )
+        return "\n".join(lines)
 
     def _resolve_model_id_for_error(self, model):
         try:
@@ -919,7 +994,7 @@ class BurveGoogleImageGenBase:
         reference_images=None,
         character_pipe=None,
         aspect_ratio_override="",
-        request_timeout_seconds=DEFAULT_REQUEST_TIMEOUT_SECONDS,
+        request_timeout_seconds=0,
         retry_attempts=DEFAULT_RETRY_ATTEMPTS,
         api_mode="auto",
         response_mode="text_and_image",
@@ -937,17 +1012,25 @@ class BurveGoogleImageGenBase:
         output_compression_quality=90,
         person_generation="default",
         prominent_people="default",
+        source_image=None,
+        mask=None,
     ):
         request = None
         try:
+            selection = normalize_model_selection(model, self.PROVIDER_ID)
+            nb3 = selection.model_id == NANO_BANANA_3
+            operation = selection.values.get("operation", "generate")
             resolved_inputs = self._resolve_generation_inputs(
-                prompt=prompt,
+                prompt="" if operation == "upscale" else prompt,
                 system_instructions=system_instructions,
                 reference_images=reference_images,
                 reference_pack=reference_pack,
-                character_pipe=character_pipe,
+                character_pipe=character_pipe if operation == "generate" else None,
+                require_prompt=operation == "generate",
             )
-            request_timeout_seconds = self._normalize_request_timeout_seconds(request_timeout_seconds)
+            request_timeout_seconds = self._normalize_request_timeout_seconds(
+                request_timeout_seconds, selection.values,
+            )
             retry_attempts = self._normalize_retry_attempts(retry_attempts)
         except ValueError as e:
             return self._blank_result(str(e))
@@ -987,6 +1070,8 @@ class BurveGoogleImageGenBase:
                 person_generation=person_generation,
                 prominent_people=prominent_people,
                 grounding_renderer=grounding_renderer,
+                source_image=source_image if nb3 else None,
+                mask=mask if operation == "masked_edit" else None,
             )
         except GeminiAspectRatioCompatibilityError:
             raise
@@ -1010,7 +1095,11 @@ class BurveGoogleImageGenBase:
             )
 
         try:
-            client = self._build_client(effective_location=request.effective_location)
+            client = self._build_client(
+                effective_location=request.effective_location,
+                model_id=request.model_id,
+                api_mode=request.api_mode,
+            )
             availability_message = self._verify_model_availability(client, request)
             preflight_messages = request.preflight_messages
             if availability_message:
@@ -1023,16 +1112,17 @@ class BurveGoogleImageGenBase:
                 retry_attempts=retry_attempts,
             )
             preflight_messages = (*preflight_messages, *request_diagnostics)
-            if request.api_mode == "interactions":
-                parsed_response = parse_interaction_response(
-                    response,
-                    preflight_messages=preflight_messages,
+            parse_response = (
+                parse_interaction_response if request.api_mode == "interactions"
+                else parse_generate_content_response
+            )
+            parse_options = {}
+            if nb3:
+                parse_options["operation"] = request.operation
+                parse_options["file_loader"] = lambda uri: download_gemini_asset(
+                    uri, provider_id=self.PROVIDER_ID, client=client
                 )
-            else:
-                parsed_response = parse_generate_content_response(
-                    response,
-                    preflight_messages=preflight_messages,
-                )
+            parsed_response = parse_response(response, preflight_messages=preflight_messages, **parse_options)
 
             system_messages = self._append_character_pipe_override_note(
                 parsed_response.system_messages,
@@ -1057,7 +1147,7 @@ class BurveGoogleImageGenBase:
                 model_id=request.model_id,
                 api_mode=request.api_mode,
                 interaction_id=parsed_response.interaction_id,
-                stored=conversation_mode == "stateful",
+                stored=bool(request.interaction_kwargs.get("store", False)),
             )
 
             return (
@@ -1115,8 +1205,13 @@ class BurveGoogleImageGen(BurveGoogleImageGenBase):
             "After setting GEMINI_API_KEY and restarting ComfyUI, run this node again."
         )
 
-    def _build_client(self, effective_location=""):
-        return genai.Client(api_key=os.getenv("GEMINI_API_KEY", "").strip())
+    def _build_client(self, effective_location="", *, model_id="", api_mode=""):
+        # GenerateContent owns its retry budget; replaying a stored Interaction
+        # after an ambiguous error could submit the same paid request twice.
+        return genai.Client(
+            api_key=os.getenv("GEMINI_API_KEY", "").strip(),
+            http_options={"api_version": "v1beta", "retry_options": {"attempts": 1}},
+        )
 
 
 class BurveVertexImageGen(BurveGoogleImageGenBase):
@@ -1160,11 +1255,15 @@ class BurveVertexImageGen(BurveGoogleImageGenBase):
             "After setting the environment and restarting ComfyUI, run this node again."
         )
 
-    def _build_client(self, effective_location=""):
+    def _build_client(self, effective_location="", *, model_id="", api_mode=""):
+        options = {"retry_options": {"attempts": 1}}
+        if model_id == NANO_BANANA_3:
+            options["api_version"] = "v1" if api_mode == "generate_content" else "v1beta1"
         return genai.Client(
             vertexai=True,
             project=self._get_vertex_project(),
             location=effective_location or self._get_vertex_location(),
+            http_options=options,
         )
 
 
@@ -1353,7 +1452,7 @@ class BurveListGoogleImageModels:
             key = os.getenv("GEMINI_API_KEY", "").strip()
             if not key:
                 return ("GEMINI_API_KEY is not set.",)
-            client = genai.Client(api_key=key)
+            client = genai.Client(api_key=key, http_options={"api_version": "v1beta"})
             location = ""
         elif provider == "vertex":
             project = os.getenv("GOOGLE_CLOUD_PROJECT", "").strip()
@@ -3031,6 +3130,16 @@ class BurveSaveGeneratedImage:
             },
             "optional": {
                 "generated_image_pipe": ("GENERATED_IMAGE_PIPE",),
+                "save_illustrator_svg": ("BOOLEAN", {
+                    "default": False,
+                    "display_name": "Save Illustrator SVG copy",
+                    "tooltip": "Save an additional _Illustrator.svg with Illustrator-compatible image and layer references.",
+                }),
+                "save_layered_psd": ("BOOLEAN", {
+                    "default": False,
+                    "display_name": "Save layered PSD",
+                    "tooltip": "Save two or more output PNGs as one additional Photoshop document. The first PNG is the bottom layer.",
+                }),
             },
             "hidden": {
                 "prompt": "PROMPT",
@@ -3043,15 +3152,6 @@ class BurveSaveGeneratedImage:
     FUNCTION = "save"
     CATEGORY = "BurveTools"
     OUTPUT_NODE = True
-
-    def _mime_type_to_extension(self, mime_type):
-        return {
-            "image/png": "png",
-            "image/jpeg": "jpg",
-            "image/webp": "webp",
-            "image/heic": "heic",
-            "image/heif": "heif",
-        }.get(mime_type)
 
     def _normalize_generated_image_pipe(self, generated_image_pipe):
         if generated_image_pipe is None:
@@ -3137,13 +3237,19 @@ class BurveSaveGeneratedImage:
         Image.fromarray(image_np).save(output_path, **save_kwargs)
         return output_path
 
-    def save(self, image, filename_prefix="Burve", generated_image_pipe=None, prompt=None, extra_pnginfo=None):
+    def save(self, image, filename_prefix="Burve", generated_image_pipe=None, prompt=None, extra_pnginfo=None,
+             save_illustrator_svg=False, save_layered_psd=False):
         shape = getattr(image, "shape", None)
         if shape is None or len(shape) != 4:
             raise ValueError("[BurveSaveGeneratedImage] Expected IMAGE tensor with shape (B, H, W, C).")
 
         normalized_pipe = self._normalize_generated_image_pipe(generated_image_pipe)
         if normalized_pipe is not None:
+            if normalized_pipe.get("generation_failed") and not normalized_pipe.get("items"):
+                return {
+                    "ui": {"images": []},
+                    "result": ("No file saved. See the generator's system_messages output.",),
+                }
             all_items = list(normalized_pipe.get("items", []))
             final_items = [item for item in all_items if not item.get("is_thought", False)]
             normalized_pipe = dict(normalized_pipe)
@@ -3159,6 +3265,7 @@ class BurveSaveGeneratedImage:
         )
 
         pipe_items = list(normalized_pipe.get("items", [])) if normalized_pipe else []
+        psd_layers = []
         entry_count = max(batch_size, len(pipe_items))
         if pipe_items and len(pipe_items) != batch_size:
             lines.append(
@@ -3172,8 +3279,12 @@ class BurveSaveGeneratedImage:
             frame = image[index] if index < batch_size else None
             filename_with_batch_num = filename.replace("%batch_num%", str(index))
             mime_type = item.get("mime_type") if item else None
-            extension = self._mime_type_to_extension(mime_type) if mime_type else None
+            extension = ASSET_EXTENSIONS.get(mime_type)
             raw_bytes = item.get("raw_bytes") if item else None
+
+            if item and item.get("uri") and raw_bytes is None:
+                lines.append(f"pipe item {index + 1} has no local file: {item['uri']}")
+                continue
 
             if raw_bytes is not None and extension is not None:
                 file = f"{filename_with_batch_num}_{counter:05}_.{extension}"
@@ -3181,6 +3292,13 @@ class BurveSaveGeneratedImage:
                 with open(output_path, "wb") as handle:
                     handle.write(raw_bytes)
                 lines.append(output_path)
+                if extension == "svg" and save_illustrator_svg:
+                    companion = Path(full_output_folder) / f"{filename_with_batch_num}_{counter:05}_Illustrator.svg"
+                    try:
+                        save_illustrator_svg_copy(raw_bytes, companion)
+                        lines.append(str(companion))
+                    except (ValueError, OSError) as error:
+                        lines.append(f"Could not save Illustrator copy of {file}: {error}")
             elif frame is not None:
                 file = f"{filename_with_batch_num}_{counter:05}_.png"
                 output_path = os.path.join(full_output_folder, file)
@@ -3203,14 +3321,22 @@ class BurveSaveGeneratedImage:
                 )
                 counter += 1
                 continue
-            ui_images.append(
-                {
-                    "filename": file,
-                    "subfolder": subfolder,
-                    "type": "output",
-                }
-            )
+            if extension != "svg":
+                ui_images.append({"filename": file, "subfolder": subfolder, "type": "output"})
+            if save_layered_psd and file.endswith(".png") and not (
+                item and (item.get("is_thought") or item.get("role") == "preview")
+            ):
+                psd_layers.append(Path(output_path))
             counter += 1
+
+        if len(psd_layers) > 1:
+            first = psd_layers[0]
+            companion = first.with_name(first.stem + "Layers.psd")
+            try:
+                write_layered_psd(psd_layers, companion)
+                lines.append(str(companion))
+            except Exception as error:
+                lines.append(f"Could not save layered PSD: {error}")
 
         if normalized_pipe is not None and normalized_pipe.get("notes"):
             lines.append(normalized_pipe["notes"])
